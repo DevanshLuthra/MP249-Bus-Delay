@@ -1,4 +1,6 @@
-﻿import sqlite3
+﻿
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import mlflow
@@ -23,6 +25,7 @@ def restore_registry():
 
     exports = {}
 
+    # Validate exported artifacts before creating the database.
     for version in (1, 2):
         folder = ARTIFACTS / f"v{version}"
 
@@ -33,85 +36,108 @@ def restore_registry():
             "python_env.yaml",
             "requirements.txt"
         ):
-            if not (folder / filename).is_file():
-                raise FileNotFoundError(folder / filename)
+            artifact = folder / filename
+
+            if not artifact.is_file() or artifact.stat().st_size == 0:
+                raise FileNotFoundError(
+                    f"Missing or empty artifact: {artifact}"
+                )
 
         metadata = yaml.safe_load(
             (folder / "MLmodel").read_text(encoding="utf-8")
         )
 
+        if not isinstance(metadata, dict):
+            raise ValueError(f"Invalid MLmodel metadata: {folder}")
+
+        for key in ("model_id", "run_id"):
+            value = metadata.get(key)
+
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"Missing or invalid {key} in {folder}"
+                )
+
         exports[version] = (folder, metadata)
 
     try:
-        with sqlite3.connect(
-            SOURCE.as_uri() + "?mode=ro", uri=True
+        # Copy the original database without modifying it.
+        with closing(
+            sqlite3.connect(SOURCE.as_uri() + "?mode=ro", uri=True)
         ) as source:
-            with sqlite3.connect(DESTINATION) as destination:
+            with closing(sqlite3.connect(DESTINATION)) as destination:
                 source.backup(destination)
 
-        with sqlite3.connect(DESTINATION) as conn:
+        # Update portable database paths.
+        with closing(sqlite3.connect(DESTINATION)) as conn:
             conn.row_factory = sqlite3.Row
 
-            rows = conn.execute(
-                """
-                SELECT version, source, run_id
-                FROM model_versions
-                WHERE name = ? AND workspace = ?
-                ORDER BY version
-                """,
-                (MODEL_NAME, "default")
-            ).fetchall()
-
-            if [row["version"] for row in rows] != [1, 2]:
-                raise RuntimeError("Expected registry versions 1 and 2")
-
-            for row in rows:
-                version = row["version"]
-                folder, metadata = exports[version]
-
-                model_id = metadata["model_id"]
-
-                if row["source"] != f"models:/{model_id}":
-                    raise RuntimeError("Model ID mismatch")
-
-                if row["run_id"] != metadata["run_id"]:
-                    raise RuntimeError("Run ID mismatch")
-
-                artifact_uri = folder.resolve().as_uri()
-
-                updated = conn.execute(
+            with conn:
+                rows = conn.execute(
                     """
-                    UPDATE logged_models
-                    SET artifact_location = ?
-                    WHERE model_id = ? AND source_run_id = ?
+                    SELECT version, source, run_id
+                    FROM model_versions
+                    WHERE name = ? AND workspace = ?
+                    ORDER BY version
                     """,
-                    (artifact_uri, model_id, row["run_id"])
-                )
+                    (MODEL_NAME, "default")
+                ).fetchall()
 
-                if updated.rowcount != 1:
-                    raise RuntimeError("Logged model not found")
+                if [row["version"] for row in rows] != [1, 2]:
+                    raise RuntimeError(
+                        "Expected registry versions 1 and 2"
+                    )
 
-                updated = conn.execute(
-                    """
-                    UPDATE model_versions
-                    SET storage_location = ?
-                    WHERE name = ? AND version = ? AND workspace = ?
-                    """,
-                    (artifact_uri, MODEL_NAME, version, "default")
-                )
+                for row in rows:
+                    version = row["version"]
+                    folder, metadata = exports[version]
 
-                if updated.rowcount != 1:
-                    raise RuntimeError("Registry update failed")
+                    model_id = metadata["model_id"]
 
-                print(f"Restored version {version}: {artifact_uri}")
+                    if row["source"] != f"models:/{model_id}":
+                        raise RuntimeError("Model ID mismatch")
 
-            integrity = conn.execute(
-                "PRAGMA integrity_check"
-            ).fetchone()[0]
+                    if row["run_id"] != metadata["run_id"]:
+                        raise RuntimeError("Run ID mismatch")
 
-            if integrity != "ok":
-                raise RuntimeError("Database integrity check failed")
+                    artifact_uri = folder.resolve().as_uri()
 
+                    updated = conn.execute(
+                        """
+                        UPDATE logged_models
+                        SET artifact_location = ?
+                        WHERE model_id = ? AND source_run_id = ?
+                        """,
+                        (artifact_uri, model_id, row["run_id"])
+                    )
+
+                    if updated.rowcount != 1:
+                        raise RuntimeError("Logged model not found")
+
+                    updated = conn.execute(
+                        """
+                        UPDATE model_versions
+                        SET storage_location = ?
+                        WHERE name = ? AND version = ? AND workspace = ?
+                        """,
+                        (artifact_uri, MODEL_NAME, version, "default")
+                    )
+
+                    if updated.rowcount != 1:
+                        raise RuntimeError("Registry update failed")
+
+                    print(f"Restored version {version}: {artifact_uri}")
+
+                integrity = conn.execute(
+                    "PRAGMA integrity_check"
+                ).fetchone()[0]
+
+                if integrity != "ok":
+                    raise RuntimeError(
+                        "Database integrity check failed"
+                    )
+
+        # Verify restored models through MLflow.
         tracking_uri = "sqlite:///" + DESTINATION.as_posix()
         mlflow.set_tracking_uri(tracking_uri)
         mlflow.set_registry_uri(tracking_uri)
@@ -126,12 +152,12 @@ def restore_registry():
             raise RuntimeError("Unexpected champion version")
 
         for version in (1, 2):
-            model = mlflow.pyfunc.load_model(
+            mlflow.pyfunc.load_model(
                 f"models:/{MODEL_NAME}/{version}"
             )
             print(f"Version {version} loaded successfully")
 
-        model = mlflow.pyfunc.load_model(
+        mlflow.pyfunc.load_model(
             f"models:/{MODEL_NAME}@champion"
         )
 
@@ -143,7 +169,19 @@ def restore_registry():
 
     except Exception:
         print("Restoration failed. Original database preserved.")
-        print("Inspect or remove the incomplete portable database.")
+
+        # Remove incomplete portable database and SQLite sidecar files.
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            incomplete_file = Path(str(DESTINATION) + suffix)
+
+            try:
+                incomplete_file.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                print(
+                    f"Could not remove {incomplete_file}: "
+                    f"{cleanup_error}"
+                )
+
         raise
 
 
