@@ -15,3 +15,7 @@ logs/
 reports/monitoring_history.csv
 reports/retraining_state.json
 scripts/monitor_drift.backup.py
+
+mlflow_portable.db*
+
+mlflow_portable_backup*.db
